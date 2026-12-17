@@ -37,13 +37,14 @@ Each folder between `skills/` and a skill name is a filter. Every filter must ma
 | `skills/work/codex/my-skill/` | Codex on machines tagged `work` |
 | `instructions/windows.md` | Detected agents on Windows that accept global instructions |
 
-`windows`, `mac`, and `linux` are automatic tags. When you want machine-specific rules, add entries like `{"laptop": {"tags": ["work"]}}` to [machines.json](machines.json). Use a distinct label, with no spaces, different from built-in filters and tags. Preview with `python squad.py sync --as laptop --dry-run`, then run `python squad.py sync --as laptop` to save it on that machine.
+`windows`, `mac`, and `linux` are automatic tags. When you want machine-specific rules, add entries like `{"laptop": {"tags": ["work"]}}` to [machines.json](machines.json). Use a distinct label, with no spaces, different from built-in filters and tags. Preview with `python squad.py sync --as laptop --dry-run`, then run `python squad.py sync --as laptop` to save it on that machine. To rename a machine, keep its old label in `aliases`, like `{"laptop": {"aliases": ["old-name"]}}`. Sync saves the new name, and old filters and `--as` commands still work.
 
 | Agent | Default skill folder | Global instructions |
 |---|---|---|
 | Claude Code (`claude`) | `~/.claude/skills` | `~/.claude/CLAUDE.md` |
 | Codex (`codex`) | `~/.agents/skills` | `~/.codex/AGENTS.md` |
-| Antigravity (`antigravity` or `antigravity-cli`) | `~/.gemini/<filter>/skills` | `~/.gemini/GEMINI.md` |
+| Antigravity (`antigravity`, including T3 Code) | `~/.gemini/config/skills` | `~/.gemini/GEMINI.md` |
+| Antigravity CLI (`antigravity-cli`) | `~/.gemini/config/skills` when shared with Antigravity, otherwise `~/.gemini/antigravity-cli/skills` | `~/.gemini/GEMINI.md` |
 | OpenCode (`opencode`) | `~/.config/opencode/skills` or shared folders | `~/.config/opencode/AGENTS.md` |
 | Cursor (`cursor`) | `~/.cursor/skills` | |
 | Muse Code (`muse`) | `~/.config/muse/skills` or shared folders | `~/.config/muse/AGENTS.md` |
@@ -55,8 +56,8 @@ Sync replaces its marked instruction block and preserves text around it. It back
 ## Add a second machine or turn on autosync
 
 1. Make your first commit and push it to a remote you choose. A private remote is handy for personal instructions. On the second machine, clone that remote and repeat the agent setup and sync checks. On macOS, put the checkout in your home folder outside Desktop or Documents so the scheduler can read it.
-2. Once the checkout is clean and tracks the remote branch, run `python squad.py autosync on` on each machine where you want it. This creates `AgentToolbox-<name>` in Windows Task Scheduler or a matching entry in `crontab -l` on macOS or Linux. It runs every two minutes while the machine can run it.
-3. After a scheduled run, check that `completed_at` in `sync.json` advanced and its revision matches `git rev-parse "@{upstream}"`. Read `~/.agent-toolboxes/<name>/sync.log` for the latest background run. Background sync stops on local edits, unpublished commits, or a failed pull. Run `python squad.py autosync off` to remove the job.
+2. Once the checkout is clean and tracks the remote branch, run `python squad.py autosync on` on each machine where you want it. This creates `AgentToolbox-<name>` in Windows Task Scheduler, a `com.agenttoolbox.<name>` LaunchAgent on macOS (so Git can read the keychain), or a matching entry in `crontab -l` on Linux. Sync runs from the main checkout, not a linked Git worktree, so your agents never point at a temporary copy. Pass `--allow-worktree` to override. It runs every two minutes while the machine can run it.
+3. Run `python squad.py status` for a quick check of the installed revision, autosync, and the last log error. After a scheduled run, check that `completed_at` in `sync.json` advanced and its revision matches `git rev-parse "@{upstream}"`. Read `~/.agent-toolboxes/<name>/sync.log` for the latest background run. Background sync stops on local edits, unpublished commits, or a failed pull. Run `python squad.py autosync off` to remove the job. When a pull changes `squad.py`, sync reruns the new version right away.
 
 ## Reuse the templates
 

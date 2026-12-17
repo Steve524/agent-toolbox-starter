@@ -74,7 +74,7 @@ Each result includes:
 - **Code Snippets** — Number of available code examples
 - **Source Reputation** — Authority indicator (High, Medium, Low, or Unknown)
 - **Benchmark Score** — Quality indicator (100 is the highest score)
-- **Versions** — List of versions if available. Use one of those versions if the user provides a version in their query. The format is `/org/project/version`.
+- **Versions** — Indexed versions, if any. When the user's project or query names a version, pass it with `--tag` (e.g. `--tag 15.4.3`, or `--tag ^15.4.3` as written in package.json), even when it is not listed: Context7 serves the indexed version that covers it.
 
 ### Selection process
 
@@ -89,26 +89,26 @@ Each result includes:
 4. If no good matches exist, clearly state this and suggest query refinements
 5. For ambiguous queries, proceed with the strongest match when a reasonable one exists; request clarification only when ambiguity prevents a useful lookup
 
-### Version-specific IDs
+### Versions
 
-If the user mentions a specific version, use a version-specific library ID:
+If the user's project or question names a version, pass it with `--tag`:
 
 ```bash
 # General (latest indexed)
 npx ctx7@latest docs /vercel/next.js "How to set up app router"
 
 # Version-specific
-npx ctx7@latest docs /vercel/next.js/v16.2.9 "How to set up app router"
+npx ctx7@latest docs /vercel/next.js "How to set up app router" --tag 16.2.9
 ```
 
-The available versions are listed in the `library` command output. Use the closest match to what the user specified, and tell the user when the exact version is unavailable and which version you used instead.
+The available versions are listed in the `library` command output. Pass the exact version the user specified, even when it is not listed: Context7 serves the indexed version that covers it. If it serves a different version, tell the user which one.
 
 ## Step 2: Query Documentation
 
 Retrieves up-to-date documentation and code examples for the resolved library.
 
 ```bash
-npx ctx7@latest docs /facebook/react "How to clean up useEffect with async operations"
+npx ctx7@latest docs /reactjs/react.dev "How to clean up useEffect with async operations"
 npx ctx7@latest docs /vercel/next.js "How to add an authentication proxy to app router"
 npx ctx7@latest docs /prisma/prisma "How to define one-to-many relations with cascade delete"
 ```
@@ -135,6 +135,25 @@ Describe what to look up in the library's documentation, rather than the task to
 
 The output contains two types of content: **code snippets** (titled, with language-tagged blocks) and **info snippets** (prose explanations with breadcrumb context).
 
+## Other Commands
+
+These count toward the 3-command limit.
+
+```bash
+# Don't know which library owns the answer: search all docs in one step
+npx ctx7@latest search "How to stream an OpenAI response from a Next.js route"
+npx ctx7@latest search "How to validate an email" --library zod   # repeat --library for up to four
+
+# Docs are thin: search or read the library's source code at a version
+npx ctx7@latest code /colinhacks/zod "safeParse" --op definition
+# --op: grep (default), behavior, definition, references, implementations, outline, read, list
+
+# Upgrading: breaking changes, codemods, and deprecations between two versions
+npx ctx7@latest get-upgrade-guide /vercel/next.js 14.2.3 16
+```
+
+For `get-upgrade-guide`, pass the exact installed version from the lockfile. A bare major like `14` may resolve to a different release than the one installed. Long guides are paged with `--page`.
+
 ## Authentication
 
 Works without authentication. For higher rate limits:
@@ -159,7 +178,7 @@ Do not silently fall back to training data — always tell the user why Context7
 
 ## Common Mistakes
 
-- Library IDs require a `/` prefix — `/facebook/react` not `facebook/react`
+- Library IDs require a `/` prefix — `/reactjs/react.dev` not `reactjs/react.dev`
 - Always run `npx ctx7@latest library` first — `npx ctx7@latest docs react "hooks"` will fail without a valid ID
 - Use descriptive queries, not single words — `"React useEffect cleanup function"` not `"hooks"`
 - One topic per query — split `"routing and auth and caching"` into a separate `docs` command per concept, unless the question is about how they interact

@@ -152,6 +152,71 @@ class SyncTest(unittest.TestCase):
         self.assertIn("caveman@plugins", config.read_text())
         self.assertTrue(unrelated.is_file())
 
+    def test_machine_alias_migrates_saved_name_and_keeps_filters(self):
+        write(self.repo / "machines.json", json.dumps({"laptop": {"aliases": ["desktop"], "tags": ["home"]},
+                                                       "work-vm": {"tags": ["work"]}}))
+        saved = self.home / ".agent-toolboxes/test-toolbox/machine"
+        write(saved, "desktop")
+        write(self.repo / "skills/laptop/new-name/SKILL.md", "renamed machine skill")
+        self.sync(dry=True)
+        self.assertEqual(saved.read_text(), "desktop")
+        self.sync()
+        self.assertEqual(saved.read_text(), "laptop")
+        self.assertEqual(self.ls(".agents/skills"), ["new-name", "only-desktop", "shared"])
+        self.sync(machine="desktop")
+        self.assertEqual(saved.read_text(), "laptop")
+
+    def test_t3_antigravity_gets_skills_in_its_global_folder(self):
+        (self.home / ".t3/tools/antigravity-acp").mkdir(parents=True)
+        self.sync(machine="desktop")
+        self.assertEqual(self.ls(".gemini/config/skills"), ["only-desktop", "shared"])
+        self.assertEqual(self.sync(), [])
+
+    def test_skill_folder_symlinked_to_install_folder_is_not_a_duplicate(self):
+        (self.home / ".gemini/antigravity").mkdir(parents=True)
+        (self.home / ".gemini/config/skills").mkdir(parents=True)
+        try:
+            (self.home / ".gemini/antigravity-cli").mkdir(parents=True)
+            (self.home / ".gemini/antigravity-cli/skills").symlink_to(
+                self.home / ".gemini/config/skills", target_is_directory=True)
+        except OSError:
+            self.skipTest("symlinks not allowed here")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            squad.sync(self.home, self.repo, pull=False, machine="desktop")
+        self.assertEqual(self.ls(".gemini/config/skills"), ["only-desktop", "shared"])
+        self.assertNotIn("duplicates a skill", out.getvalue())
+
+    def test_worktree_blocks_sync_and_autosync_on_but_allows_dry_run_and_override(self):
+        write(self.repo / ".git", "gitdir: /somewhere/else/.git/worktrees/branch\n")
+        self.assertTrue(squad.is_worktree(self.repo))
+        self.assertTrue(self.sync(machine="desktop", dry=True))
+        with self.assertRaisesRegex(SystemExit, "linked git worktree"):
+            self.sync(machine="desktop")
+        with self.assertRaisesRegex(SystemExit, "linked git worktree"):
+            squad.autosync(True, self.home, repo=self.repo)
+        self.assertTrue(self.sync(machine="desktop", allow_worktree=True))
+
+    def test_with_block_handles_reversed_markers(self):
+        start, end = "<!-- t:start -->", "<!-- t:end -->"
+        result = squad.with_block(f"{end}\nstuff\n{start}\n", "hello", "t")
+        self.assertIn(f"{start}\nhello\n{end}", result)
+
+    def test_status_reports_sync_state_and_log_error(self):
+        state = self.home / ".agent-toolboxes/test-toolbox"
+        write(state / "machine", "desktop")
+        write(state / "sync.json", json.dumps({
+            "revision": "abcdef1234567890", "dirty": False, "completed_at": "2026-12-13T12:00:00Z"}))
+        write(state / "autosync", "")
+        write(state / "sync.log", "2026-12-13 12:00:00\nsync blocked: git pull failed: offline\n")
+        info = squad.status(self.home, self.repo)
+        self.assertEqual(info["machine"], "desktop")
+        self.assertEqual(info["installed_revision"], "abcdef1234567890")
+        rendered = squad.format_status(info)
+        self.assertIn("machine:   desktop", rendered)
+        self.assertIn("autosync:  every 2 min", rendered)
+        self.assertIn("last log:  sync blocked: git pull failed: offline", rendered)
+
     def test_dry_run_writes_nothing(self):
         self.assertTrue(self.sync(machine="desktop", dry=True))
         self.assertFalse((self.home / ".claude/skills").exists())

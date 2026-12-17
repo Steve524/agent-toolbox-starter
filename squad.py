@@ -2,6 +2,7 @@
 """Sync coding-agent skills and instructions across machines.
 
     python squad.py sync [--as NAME] [--dry-run]   pull, then install skills + instructions here
+    python squad.py status                         show installed revision, autosync, and log health
     python squad.py autosync on|off                 run sync every 2 minutes in the background
     python squad.py new [TEMPLATE] [DEST]           copy a template (no name: list them)
 
@@ -25,6 +26,7 @@ import contextlib
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shlex
 import shutil
@@ -36,6 +38,7 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parent
 OS_TAG = {"win32": "windows", "darwin": "mac"}.get(sys.platform, "linux")
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # stops the background task flashing a console on Windows
+RESTARTED = "AGENT_TOOLBOX_RESTARTED"  # set on the rerun after a pull changed squad.py
 
 # harness: (folder that means it's installed, global instructions file, skill folders it reads).
 # Paths are relative to ~. We install into the first skill folder; the rest are read too,
@@ -44,8 +47,10 @@ NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)  # stops the background t
 HARNESSES = {
     "claude": (".claude", ".claude/CLAUDE.md", [".claude/skills"]),
     "codex": (".codex", ".codex/AGENTS.md", [".agents/skills", ".codex/skills"]),
-    "antigravity": (".gemini/antigravity", ".gemini/GEMINI.md", [".gemini/antigravity/skills"]),
-    "antigravity-cli": (".gemini/antigravity-cli", ".gemini/GEMINI.md", [".gemini/antigravity-cli/skills"]),
+    "antigravity": (".gemini/antigravity", ".gemini/GEMINI.md",
+                    [".gemini/config/skills", ".gemini/antigravity/skills"]),
+    "antigravity-cli": (".gemini/antigravity-cli", ".gemini/GEMINI.md",
+                        [".gemini/antigravity-cli/skills", ".gemini/config/skills"]),
     "cursor": (".cursor", None, [".cursor/skills"]),
     # After native readers: these harnesses also read shared folders, so they rarely need their own copy.
     "opencode": (".config/opencode", ".config/opencode/AGENTS.md",
@@ -119,13 +124,27 @@ def make_room(target: Path, expected: str | None, backup_root: Path, home: Path,
     return True
 
 
+def is_worktree(repo: Path) -> bool:
+    """True when repo is a linked git worktree (.git is a file pointing to the main repo)."""
+    return (repo / ".git").is_file()
+
+
+def read_json(path: Path, default=None):
+    """Read a JSON file; return default when it is missing or corrupt instead of aborting."""
+    try:
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return default
+
+
 def with_block(old: str, body: str, name: str) -> str:
     """old with our marked block replaced (or appended). Everything outside the markers is untouched."""
     start, end = f"<!-- {name}:start -->", f"<!-- {name}:end -->"
     block = f"{start}\n{body.strip()}\n{end}"
-    if start in old and end in old:
+    if start in old:
         head, rest = old.split(start, 1)
-        return head + block + rest.split(end, 1)[1]
+        if end in rest:
+            return head + block + rest.split(end, 1)[1]
     return (old.rstrip() + "\n\n" if old.strip() else "") + block + "\n"
 
 
@@ -203,13 +222,21 @@ def has_upstream(repo: Path) -> bool:
     return result.returncode == 0
 
 
+class Restart(Exception):
+    """The pull changed squad.py, so this run's code is stale. Rerun the new file."""
+
+
 def sync(home: Path, repo: Path = REPO, machine: str | None = None, dry: bool = False,
-         pull: bool = True, background: bool = False) -> list[str]:
+         pull: bool = True, background: bool = False, restart: bool = False,
+         allow_worktree: bool = False) -> list[str]:
     """Install local files, pulling first when the checkout is clean and tracks a remote."""
     name = toolbox_name(repo)
     state = state_path(home, name)
     if dry:
         return install(home, repo, machine, name, dry=True)
+    if not allow_worktree and is_worktree(repo):
+        sys.exit(f"sync blocked: {repo} is a linked git worktree. Run sync from the main checkout, "
+                 "or pass --allow-worktree if you really want global instructions to point here.")
     with locked(state):
         source = repo_status(repo) if pull else None
         if source is not None:
@@ -219,7 +246,11 @@ def sync(home: Path, repo: Path = REPO, machine: str | None = None, dry: bool = 
             if background and not tracked:
                 sys.exit("sync blocked: set a Git upstream before running background sync")
             if tracked and not source["dirty"]:
+                script = repo / "squad.py"
+                code = script.read_bytes() if script.exists() else b""
                 git_pull(repo, strict=background)
+                if restart and script.exists() and script.read_bytes() != code:
+                    raise Restart  # leaving the lock block releases the lock for the rerun
                 if toolbox_name(repo) != name:
                     sys.exit("sync blocked: toolbox.json name changed during pull; keep the installed name stable")
                 source = repo_status(repo)
@@ -240,18 +271,24 @@ def install(home: Path, repo: Path, machine: str | None, toolbox: str, dry: bool
     """Install this repo's skills and instructions into every harness found in home. Returns the changes."""
     state = state_path(home, toolbox)
     machines = json.loads((repo / "machines.json").read_text(encoding="utf-8"))
+    aliases = {alias: name for name, config in machines.items() for alias in config.get("aliases", [])}
+    machine = aliases.get(machine, machine)
     if machine and machine not in machines:
         sys.exit(f"'{machine}' is not in machines.json. Add it there first. Known: {', '.join(machines)}")
-    if machine and not dry:
-        state.mkdir(parents=True, exist_ok=True)
-        (state / "machine").write_text(machine, encoding="utf-8")
     saved = state / "machine"
-    name = machine or (saved.read_text(encoding="utf-8").strip() if saved.exists() else None)
+    previous = saved.read_text(encoding="utf-8").strip() if saved.exists() else None
+    name = aliases.get(machine or previous, machine or previous)
+    if name and not dry and (machine or name != previous):
+        state.mkdir(parents=True, exist_ok=True)
+        saved.write_text(name, encoding="utf-8")
     tags = [*machines.get(name, {}).get("tags", []), OS_TAG]
-    me = {"universal", *tags, *([name] if name else [])}
-    known = {"universal", "windows", "mac", "linux", *HARNESSES, *machines,
+    me = {"universal", *tags, *([name] if name else []), *machines.get(name, {}).get("aliases", [])}
+    known = {"universal", "windows", "mac", "linux", *HARNESSES, *machines, *aliases,
              *(t for m in machines.values() for t in m.get("tags", []))}
-    here = [h for h, (marker, _, _) in HARNESSES.items() if (home / marker).is_dir()]
+    # T3 Code runs Antigravity without ~/.gemini/antigravity, so its tool folder counts too.
+    here = [h for h, (marker, _, _) in HARNESSES.items()
+            if (home / marker).is_dir()
+            or (h == "antigravity" and (home / ".t3/tools/antigravity-acp").is_dir())]
 
     print(f"{toolbox} | machine: {name or '(unnamed)'} [{', '.join(tags)}] | harnesses: {', '.join(here) or 'none found'}")
     if not here:
@@ -292,7 +329,7 @@ def install(home: Path, repo: Path, machine: str | None, toolbox: str, dry: bool
 
     # Apply. installed.json remembers what we put where, so we only ever remove our own things.
     installed_file = state / "installed.json"
-    owned: dict[str, dict[str, str]] = json.loads(installed_file.read_text(encoding="utf-8")) if installed_file.exists() else {}
+    owned: dict[str, dict[str, str]] = read_json(installed_file, {}) if installed_file.exists() else {}
     backup_root = state / "backups" / f"{time.strftime('%Y-%m-%d_%H%M%S')}-{os.getpid()}"
     now: dict[str, dict[str, str]] = {}
     edited: list[str] = []
@@ -332,8 +369,11 @@ def install(home: Path, repo: Path, machine: str | None, toolbox: str, dry: bool
         print(f"! {path} was edited outside this repo. Your version is in the backup; copy it into the repo to keep it.")
 
     # Same name sitting in another folder a harness reads means that harness sees it twice.
+    # A folder symlinked to where we placed it is the same copy, not a duplicate.
     dupes = {(d, skill) for skill, wanting, placed in plan for h in wanting for d in HARNESSES[h][2]
-             if d not in placed and os.path.lexists(home / d / skill) and skill not in now.get(d, {})}
+             if d not in placed and os.path.lexists(home / d / skill)
+             and os.path.realpath(home / d) not in {os.path.realpath(home / p) for p in placed}
+             and skill not in now.get(d, {}) and skill not in owned.get(d, {})}
     for d, skill in sorted(dupes):
         print(f"! ~/{d}/{skill} duplicates a skill from {toolbox}. Review both copies before keeping one.")
 
@@ -368,8 +408,95 @@ def install(home: Path, repo: Path, machine: str | None, toolbox: str, dry: bool
     return changes
 
 
-def autosync(on: bool, home: Path | None = None, repo: Path = REPO) -> None:
+def status(home: Path, repo: Path = REPO) -> dict:
+    """Inspect this machine's sync state, repo revision, autosync schedule, and last log without writing."""
+    name = toolbox_name(repo)
+    state = state_path(home, name)
+    saved = state / "machine"
+    machine = saved.read_text(encoding="utf-8").strip() if saved.is_file() else None
+    machines = read_json(repo / "machines.json", {})
+    if isinstance(machines, dict):
+        aliases = {alias: m for m, cfg in machines.items()
+                   if isinstance(cfg, dict) for alias in cfg.get("aliases", [])}
+        machine = aliases.get(machine, machine)
+    info = read_json(state / "sync.json", {})
+    info = info if isinstance(info, dict) else {}
+
+    def git(*args):
+        try:
+            r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True,
+                               text=True, errors="replace", creationflags=NO_WINDOW, timeout=10)
+            return r.stdout.strip() if r.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    head = git("rev-parse", "HEAD")
+    upstream = git("rev-parse", "@{upstream}")
+    porcelain = git("status", "--porcelain", "--untracked-files=normal")
+    last_log_error = None
+    log = state / "sync.log"
+    if log.is_file():
+        lines = [x.strip() for x in log.read_text(encoding="utf-8", errors="replace").splitlines() if x.strip()]
+        for line in reversed(lines):
+            if line.startswith(("sync blocked:", "! ", "error:", "Traceback")) or "failed" in line.lower():
+                last_log_error = line
+                break
+    installed, target = info.get("revision"), upstream or head
+    return {
+        "machine": machine,
+        "repo": str(repo),
+        "worktree": is_worktree(repo),
+        "installed_revision": installed,
+        "installed_dirty": info.get("dirty"),
+        "completed_at": info.get("completed_at"),
+        "head": head,
+        "upstream": upstream,
+        "repo_dirty": bool(porcelain) if porcelain is not None else None,
+        "up_to_date": bool(installed and info.get("dirty") is False and target and installed == target),
+        "autosync": (state / "autosync").is_file(),
+        "last_log_error": last_log_error,
+    }
+
+
+def format_status(info: dict) -> str:
+    """Human-readable summary of status()."""
+    short = lambda rev: rev[:7] if rev else "(none)"
+    installed = short(info["installed_revision"])
+    if info["installed_dirty"] is not None:
+        installed += " (local edits)" if info["installed_dirty"] else " (clean)"
+    checkout = short(info["head"])
+    if info["upstream"] and info["upstream"] != info["head"]:
+        checkout += f" (upstream {short(info['upstream'])})"
+    if info["repo_dirty"]:
+        checkout += " [dirty]"
+    lines = [
+        f"machine:   {info['machine'] or '(unnamed)'}",
+        f"repo:      {info['repo']}{' (worktree)' if info['worktree'] else ''}",
+        f"installed: {installed}" + (f" at {info['completed_at']}" if info["completed_at"] else ""),
+        f"checkout:  {checkout} | {'up to date' if info['up_to_date'] else 'needs sync'}",
+        f"autosync:  {'every 2 min' if info['autosync'] else 'off'}",
+    ]
+    if info["last_log_error"]:
+        lines.append(f"last log:  {info['last_log_error']}")
+    return "\n".join(lines)
+
+
+def set_cron(marker: str, line: str | None) -> None:
+    """Replace our crontab line (ending in marker) with line, or just remove it."""
+    old = subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout.splitlines()
+    lines = [x for x in old if not x.endswith(marker)]
+    if line:
+        lines.append(line)
+    elif lines == old:
+        return  # nothing of ours to remove
+    subprocess.run(["crontab", "-"], input="\n".join(lines) + "\n", text=True, check=True, timeout=60)
+
+
+def autosync(on: bool, home: Path | None = None, repo: Path = REPO, allow_worktree: bool = False) -> None:
     """Register (or remove) a background job that runs `sync --log` every 2 minutes."""
+    if on and not allow_worktree and is_worktree(repo):
+        sys.exit(f"autosync blocked: {repo} is a linked git worktree. Run autosync on from the main checkout, "
+                 "or pass --allow-worktree if you really want the scheduler to point here.")
     home = home or Path.home()
     script = str(repo / "squad.py")
     name = toolbox_name(repo)
@@ -390,15 +517,34 @@ def autosync(on: bool, home: Path | None = None, repo: Path = REPO) -> None:
             subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden",
                             "-Command", "$ErrorActionPreference = 'Stop'; " + settings],
                            check=True, creationflags=NO_WINDOW)
-    else:
-        old = subprocess.run(["crontab", "-l"], capture_output=True, text=True).stdout
-        marker = f"# {job}"
-        lines = [line for line in old.splitlines() if not line.endswith(marker)]
+    elif sys.platform == "darwin":
+        # launchd, not cron: a LaunchAgent runs in the login session, so git can read the keychain.
+        label = f"com.agenttoolbox.{name}"
+        plist = home / f"Library/LaunchAgents/{label}.plist"
+        domain = f"gui/{os.getuid()}"
+        subprocess.run(["launchctl", "bootout", domain, str(plist)], capture_output=True)
         if on:
-            command = shlex.join([sys.executable, script, "sync", "--log"]).replace("%", r"\%")
-            lines.append(f"*/2 * * * * {command} {marker}")
-        subprocess.run(["crontab", "-"], input="\n".join(lines) + "\n", text=True, check=True)
-    log = state_path(home, name) / "sync.log"
+            write_atomic(plist, plistlib.dumps({
+                "Label": label, "ProgramArguments": [sys.executable, script, "sync", "--log"],
+                "StartInterval": 120, "RunAtLoad": True}).decode())
+            subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
+        else:
+            plist.unlink(missing_ok=True)
+        try:
+            set_cron(f"# {job}", None)  # older versions used cron here
+        except subprocess.TimeoutExpired:
+            print(f"! couldn't remove the old cron job (macOS may be asking for permission). "
+                  f"Delete the '# {job}' line with `crontab -e`.")
+    else:
+        command = shlex.join([sys.executable, script, "sync", "--log"]).replace("%", r"\%")
+        set_cron(f"# {job}", f"*/2 * * * * {command} # {job}" if on else None)
+    state = state_path(home, name)
+    if on:
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "autosync").touch()
+    else:
+        (state / "autosync").unlink(missing_ok=True)
+    log = state / "sync.log"
     print(f"autosync {'on, every 2 minutes' if on else 'off'}. Last background run: {log}")
 
 
@@ -429,15 +575,26 @@ def main(argv=None) -> None:
     s = sub.add_parser("sync", help="install skills and instructions on this machine")
     s.add_argument("--as", dest="machine", help="name this machine from machines.json (remembered after the first time)")
     s.add_argument("--dry-run", action="store_true", help="show what would change without pulling or writing")
+    s.add_argument("--allow-worktree", action="store_true", help="allow syncing from a linked git worktree")
     s.add_argument("--log", action="store_true", help=argparse.SUPPRESS)  # used by the background job
+    sub.add_parser("status", help="show installed revision, checkout state, autosync, and last log error")
     a = sub.add_parser("autosync", help="sync every 2 minutes in the background")
     a.add_argument("state", choices=["on", "off"])
+    a.add_argument("--allow-worktree", action="store_true", help="allow registering autosync from a linked git worktree")
     n = sub.add_parser("new", help="copy a template (no name lists them)")
     n.add_argument("template", nargs="?")
     n.add_argument("dest", nargs="?", default=".")
     args = p.parse_args(argv)
 
     home = Path.home()
+    restart = not os.environ.get(RESTARTED)  # one restart at most, in case the new file changes itself again
+
+    def rerun() -> int:
+        sys.stdout.flush()
+        argv_ = sys.argv[1:] if argv is None else argv
+        return subprocess.run([sys.executable, str(REPO / "squad.py"), *argv_], creationflags=NO_WINDOW,
+                              env={**os.environ, RESTARTED: "1"}).returncode
+
     if args.cmd == "sync":
         started = time.monotonic()
         if args.log and not args.dry_run:
@@ -447,17 +604,30 @@ def main(argv=None) -> None:
                 with contextlib.redirect_stdout(log), contextlib.redirect_stderr(log):
                     print(time.strftime("%Y-%m-%d %H:%M:%S"))
                     try:
-                        changes = sync(home, background=True)
+                        changes = sync(home, background=True, restart=restart,
+                                       allow_worktree=args.allow_worktree)
+                    except Restart:
+                        changes = None  # the rerun writes its own log once this one is closed
                     except SystemExit as exc:
                         print(exc)
                         raise SystemExit(1) from None
-                    print(f"made {len(changes)} change(s) in {time.monotonic() - started:.1f}s")
+                    if changes is not None:
+                        print(f"made {len(changes)} change(s) in {time.monotonic() - started:.1f}s")
+            if changes is None:
+                sys.exit(rerun())
             return
-        changes = sync(home, machine=args.machine, dry=args.dry_run)
+        try:
+            changes = sync(home, machine=args.machine, dry=args.dry_run, restart=restart,
+                           allow_worktree=args.allow_worktree)
+        except Restart:
+            print("squad.py changed in the pull, rerunning the new version")
+            sys.exit(rerun())
         print(f"{'would make' if args.dry_run else 'made'} {len(changes)} change(s)")
         print(f"finished in {time.monotonic() - started:.1f}s")
+    elif args.cmd == "status":
+        print(format_status(status(home)))
     elif args.cmd == "autosync":
-        autosync(args.state == "on")
+        autosync(args.state == "on", allow_worktree=args.allow_worktree)
     else:
         new(args.template, args.dest)
 

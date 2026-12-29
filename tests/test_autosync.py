@@ -176,7 +176,7 @@ class ScheduleTest(unittest.TestCase):
                     plist = home / "Library/LaunchAgents/com.agenttoolbox.test-toolbox.plist"
                     if platform == "win32":
                         cmd = run.call_args_list[0].args[0]
-                        self.assertEqual(cmd[cmd.index("/MO") + 1], "2")
+                        self.assertEqual(cmd[cmd.index("/MO") + 1], "10")
                         self.assertEqual(cmd[cmd.index("/TN") + 1], "AgentToolbox-test-toolbox")
                         self.assertIn("sync --log", cmd[-1])
                         settings = run.call_args.args[0][-1]
@@ -185,7 +185,7 @@ class ScheduleTest(unittest.TestCase):
                     elif platform == "darwin":
                         # launchd, so the job can read the login keychain; the old cron line goes.
                         job = plistlib.loads(plist.read_bytes())
-                        self.assertEqual(job["StartInterval"], 120)
+                        self.assertEqual(job["StartInterval"], 600)
                         self.assertEqual(job["ProgramArguments"][-2:], ["sync", "--log"])
                         cmds = [c.args[0] for c in run.call_args_list]
                         self.assertIn(["launchctl", "bootstrap", "gui/501", str(plist)], cmds)
@@ -195,7 +195,7 @@ class ScheduleTest(unittest.TestCase):
                     else:
                         cron = run.call_args.kwargs["input"]
                         self.assertIn(other_job, cron)
-                        self.assertIn("*/2 * * * *", cron)
+                        self.assertIn("*/10 * * * *", cron)
                         self.assertIn("sync --log # AgentToolbox-test-toolbox", cron)
                         self.assertNotIn(old_job, cron)
                     squad.autosync(False, home, repo)
@@ -207,6 +207,21 @@ class ScheduleTest(unittest.TestCase):
                         self.assertIn(["launchctl", "bootout"], [c.args[0][:2] for c in run.call_args_list])
                     else:
                         self.assertEqual(run.call_args.kwargs["input"], other_job + "\n")
+
+    def test_chosen_interval_is_saved_and_reused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            repo = home / "repo"
+            repo.mkdir()
+            (repo / "toolbox.json").write_text('{"name": "test-toolbox"}', encoding="utf-8")
+            with patch.object(squad.sys, "platform", "linux"), patch.object(squad.subprocess, "run") as run, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                run.return_value.stdout = ""
+                squad.autosync(True, home, repo=repo, every=30)
+                saved = json.loads((home / ".agent-toolboxes/test-toolbox/autosync.json").read_text())
+                self.assertEqual(saved, {"interval_minutes": 30, "chosen": True})
+                squad.autosync(True, home, repo=repo)
+                self.assertIn("*/30 * * * *", run.call_args.kwargs["input"])
 
     def test_background_sync_reports_failure_in_its_log(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -4,6 +4,11 @@ Keep your coding agents' skills, global instructions, and templates in one Git r
 
 ## Start with one machine
 
+For a guided setup on a new computer, open this repo in your coding agent and follow
+[templates/prompts/new-machine.md](templates/prompts/new-machine.md). It checks the tools,
+installs the harnesses you choose, names the machine, and verifies sync without moving secrets.
+
+
 1. Choose your repo name. Rename the starter folder if you want, change this README heading, and set the name in [toolbox.json](toolbox.json). Use a short lowercase Git-style name such as `my-agent-kit`. Choose it before the first install and keep it the same across clones. It identifies the local state, instruction blocks, and scheduled job.
 2. Check `git --version` and `python --version`. You need Python 3.9 or newer. Use `python3` below if that's how your machine runs Python. Install, open, and sign in to one supported coding agent so its config directory exists.
 3. Review [the 15 starter skills](skills/README.md) and personalize [instructions/universal.md](instructions/universal.md). Keep private notes and login details out of the repo.
@@ -64,4 +69,4 @@ Sync replaces its marked instruction block and preserves text around it. It back
 - `python squad.py new` lists templates.
 - `python squad.py new skill skills/universal/my-skill` creates a skill scaffold. Set the frontmatter name to match the folder.
 - `python squad.py new project-agents path/to/project` adds project instructions to a separate project. Existing files are kept.
-- `python -m unittest discover tests` checks routing, backups, and sync against temporary setups.
+- `python -m unittest discover tests` checks routing, backups, sync, and autosync against temporary setups.

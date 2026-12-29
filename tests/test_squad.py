@@ -214,7 +214,7 @@ class SyncTest(unittest.TestCase):
         self.assertEqual(info["installed_revision"], "abcdef1234567890")
         rendered = squad.format_status(info)
         self.assertIn("machine:   desktop", rendered)
-        self.assertIn("autosync:  every 2 min", rendered)
+        self.assertIn("autosync:  every 10 min", rendered)
         self.assertIn("last log:  sync blocked: git pull failed: offline", rendered)
 
     def test_dry_run_writes_nothing(self):

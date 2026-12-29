@@ -3,7 +3,7 @@
 
     python squad.py sync [--as NAME] [--dry-run]   pull, then install skills + instructions here
     python squad.py status                         show installed revision, autosync, and log health
-    python squad.py autosync on|off                 run sync every 2 minutes in the background
+    python squad.py autosync on|off [--every N]     run sync in the background
     python squad.py new [TEMPLATE] [DEST]           copy a template (no name: list them)
 
 The folder path is the routing. Every folder between skills/ and a skill is a
@@ -454,6 +454,7 @@ def status(home: Path, repo: Path = REPO) -> dict:
         "repo_dirty": bool(porcelain) if porcelain is not None else None,
         "up_to_date": bool(installed and info.get("dirty") is False and target and installed == target),
         "autosync": (state / "autosync").is_file(),
+        "autosync_minutes": read_json(state / "autosync.json", {}).get("interval_minutes", AUTOSYNC_MINUTES),
         "last_log_error": last_log_error,
     }
 
@@ -474,7 +475,7 @@ def format_status(info: dict) -> str:
         f"repo:      {info['repo']}{' (worktree)' if info['worktree'] else ''}",
         f"installed: {installed}" + (f" at {info['completed_at']}" if info["completed_at"] else ""),
         f"checkout:  {checkout} | {'up to date' if info['up_to_date'] else 'needs sync'}",
-        f"autosync:  {'every 2 min' if info['autosync'] else 'off'}",
+        f"autosync:  {f'every {info["autosync_minutes"]} min' if info['autosync'] else 'off'}",
     ]
     if info["last_log_error"]:
         lines.append(f"last log:  {info['last_log_error']}")
@@ -492,21 +493,33 @@ def set_cron(marker: str, line: str | None) -> None:
     subprocess.run(["crontab", "-"], input="\n".join(lines) + "\n", text=True, check=True, timeout=60)
 
 
-def autosync(on: bool, home: Path | None = None, repo: Path = REPO, allow_worktree: bool = False) -> None:
-    """Register (or remove) a background job that runs `sync --log` every 2 minutes."""
+AUTOSYNC_MINUTES = 10
+
+
+def autosync(on: bool, home: Path | None = None, repo: Path = REPO, allow_worktree: bool = False,
+             every: int | None = None) -> None:
+    """Register or remove a background job. A chosen interval is remembered per toolbox."""
     if on and not allow_worktree and is_worktree(repo):
         sys.exit(f"autosync blocked: {repo} is a linked git worktree. Run autosync on from the main checkout, "
                  "or pass --allow-worktree if you really want the scheduler to point here.")
     home = home or Path.home()
-    script = str(repo / "squad.py")
     name = toolbox_name(repo)
+    state = state_path(home, name)
+    schedule = state / "autosync.json"
+    saved = read_json(schedule, {})
+    if not every and isinstance(saved, dict) and saved.get("chosen"):
+        every = saved.get("interval_minutes")
+    minutes = every or AUTOSYNC_MINUTES
+    if minutes not in (2, 5, 10, 15, 30):
+        sys.exit("autosync interval must be 2, 5, 10, 15, or 30 minutes")
+    script = str(repo / "squad.py")
     job = f"AgentToolbox-{name}"
     if sys.platform == "win32":
         exe = Path(sys.executable).with_name("pythonw.exe")  # the windowless Python, so nothing pops up
         if not exe.exists():
             print("! no pythonw.exe next to this Python, so the background run may flash a console window")
             exe = Path(sys.executable)
-        cmd = (["schtasks", "/Create", "/F", "/SC", "MINUTE", "/MO", "2", "/TN", job,
+        cmd = (["schtasks", "/Create", "/F", "/SC", "MINUTE", "/MO", str(minutes), "/TN", job,
                 "/TR", f'"{exe}" "{script}" sync --log'] if on else ["schtasks", "/Delete", "/F", "/TN", job])
         if subprocess.run(cmd).returncode:
             sys.exit("schtasks failed, see the message above")
@@ -526,7 +539,7 @@ def autosync(on: bool, home: Path | None = None, repo: Path = REPO, allow_worktr
         if on:
             write_atomic(plist, plistlib.dumps({
                 "Label": label, "ProgramArguments": [sys.executable, script, "sync", "--log"],
-                "StartInterval": 120, "RunAtLoad": True}).decode())
+                "StartInterval": minutes * 60, "RunAtLoad": True}).decode())
             subprocess.run(["launchctl", "bootstrap", domain, str(plist)], check=True)
         else:
             plist.unlink(missing_ok=True)
@@ -537,15 +550,16 @@ def autosync(on: bool, home: Path | None = None, repo: Path = REPO, allow_worktr
                   f"Delete the '# {job}' line with `crontab -e`.")
     else:
         command = shlex.join([sys.executable, script, "sync", "--log"]).replace("%", r"\%")
-        set_cron(f"# {job}", f"*/2 * * * * {command} # {job}" if on else None)
-    state = state_path(home, name)
+        set_cron(f"# {job}", f"*/{minutes} * * * * {command} # {job}" if on else None)
     if on:
         state.mkdir(parents=True, exist_ok=True)
         (state / "autosync").touch()
+        write_atomic(schedule, json.dumps({"interval_minutes": minutes, "chosen": every is not None}) + "\n")
     else:
         (state / "autosync").unlink(missing_ok=True)
+        schedule.unlink(missing_ok=True)
     log = state / "sync.log"
-    print(f"autosync {'on, every 2 minutes' if on else 'off'}. Last background run: {log}")
+    print(f"autosync {f'on, every {minutes} minutes' if on else 'off'}. Last background run: {log}")
 
 
 def new(template: str | None, dest: str) -> None:
@@ -578,8 +592,10 @@ def main(argv=None) -> None:
     s.add_argument("--allow-worktree", action="store_true", help="allow syncing from a linked git worktree")
     s.add_argument("--log", action="store_true", help=argparse.SUPPRESS)  # used by the background job
     sub.add_parser("status", help="show installed revision, checkout state, autosync, and last log error")
-    a = sub.add_parser("autosync", help="sync every 2 minutes in the background")
+    a = sub.add_parser("autosync", help="sync in the background")
     a.add_argument("state", choices=["on", "off"])
+    a.add_argument("--every", type=int, choices=[2, 5, 10, 15, 30], metavar="MINUTES",
+                   help=f"2, 5, 10, 15, or 30 (default {AUTOSYNC_MINUTES}); this machine remembers it")
     a.add_argument("--allow-worktree", action="store_true", help="allow registering autosync from a linked git worktree")
     n = sub.add_parser("new", help="copy a template (no name lists them)")
     n.add_argument("template", nargs="?")
@@ -627,7 +643,7 @@ def main(argv=None) -> None:
     elif args.cmd == "status":
         print(format_status(status(home)))
     elif args.cmd == "autosync":
-        autosync(args.state == "on", allow_worktree=args.allow_worktree)
+        autosync(args.state == "on", allow_worktree=args.allow_worktree, every=args.every)
     else:
         new(args.template, args.dest)
 

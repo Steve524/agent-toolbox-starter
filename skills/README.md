@@ -7,6 +7,7 @@ Each of these lives in `universal/` and can be moved to another filter. Keep its
 | [babysit-pr](universal/babysit-pr/SKILL.md) | Monitor a pull request |
 | [codebase-design](universal/codebase-design/SKILL.md) | Work through module design |
 | [diagnosing-bugs](universal/diagnosing-bugs/SKILL.md) | Diagnose a bug or slowdown |
+| [domain-modeling](universal/domain-modeling/SKILL.md) | Build and sharpen a project domain model |
 | [file-pr](universal/file-pr/SKILL.md) | File a pull request |
 | [find-docs](universal/find-docs/SKILL.md) | Look up current developer documentation |
 | [grill-with-docs](universal/grill-with-docs/SKILL.md) | Stress-test a design and record decisions |
